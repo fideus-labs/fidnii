@@ -69,6 +69,37 @@ export function buildSelection(
 }
 
 /**
+ * Move the channel axis of a fetched region last.
+ *
+ * OME-Zarr orders channels before space, one plane after another, while
+ * NiiVue reads the components of a color voxel side by side.
+ */
+function interleaveChannels(
+  { data, shape, stride }: RegionFetchResult,
+  channelAxis: number,
+): RegionFetchResult {
+  if (channelAxis === -1 || channelAxis === shape.length - 1) {
+    return { data, shape, stride }
+  }
+  const components = shape[channelAxis]
+  const planeSize = shape.slice(channelAxis + 1).reduce((a, b) => a * b, 1)
+  const interleaved = data.slice() as TypedArray
+  for (let start = 0; start < data.length; start += components * planeSize) {
+    for (let c = 0; c < components; c++) {
+      const plane = start + c * planeSize
+      for (let i = 0; i < planeSize; i++) {
+        interleaved[start + i * components + c] = data[plane + i]
+      }
+    }
+  }
+  const newShape = [...shape.filter((_, i) => i !== channelAxis), components]
+  const newStride = newShape.map((_, i) =>
+    newShape.slice(i + 1).reduce((a, b) => a * b, 1),
+  )
+  return { data: interleaved, shape: newShape, stride: newStride }
+}
+
+/**
  * RegionCoalescer handles fetching sub-regions from OME-Zarr images with:
  *
  * 1. Request deduplication - Multiple async triggers (zoom, crop changes, etc.)
@@ -180,11 +211,15 @@ export class RegionCoalescer {
         Object.keys(zarrOpts).length > 0 ? zarrOpts : undefined,
       )
 
-      const fetchResult: RegionFetchResult = {
-        data: result.data as TypedArray,
-        shape: result.shape,
-        stride: result.stride,
-      }
+      const fetchResult = interleaveChannels(
+        {
+          data: result.data as TypedArray,
+          shape: result.shape,
+          stride: result.stride,
+        },
+        // The time axis is dropped by the selection of a single point
+        ngffImage.dims.filter((dim) => dim !== "t").indexOf("c"),
+      )
 
       pendingRequest.resolve(fetchResult)
       return fetchResult

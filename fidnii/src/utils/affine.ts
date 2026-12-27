@@ -1,10 +1,18 @@
 // SPDX-FileCopyrightText: Copyright (c) Fideus Labs LLC
 // SPDX-License-Identifier: MIT
 
-import type { NgffImage } from "@fideus-labs/ngff-zarr"
+import type {
+  AnatomicalOrientation,
+  Multiscales,
+  NgffImage,
+} from "@fideus-labs/ngff-zarr"
+import { ngffTransformToItkTransform } from "@fideus-labs/ngff-zarr/browser"
 import { mat4 } from "gl-matrix"
 
-import { applyOrientationToAffine } from "./orientation.js"
+import {
+  applyOrientationToAffine,
+  getOrientationMapping,
+} from "./orientation.js"
 
 /**
  * Create a 4x4 affine transformation matrix from OME-Zarr scale and translation.
@@ -97,6 +105,75 @@ export function createAffineFromNgffImage(ngffImage: NgffImage): mat4 {
 }
 
 /**
+ * Compose the transformation an OME-Zarr 0.6 store gives from its intrinsic
+ * coordinate system (the space of each level's scale and translation) to a
+ * world system, and express the result in the RAS+ space of NIfTI.
+ *
+ * A target system with anatomical orientations is preferred. One without any
+ * counts only when the intrinsic system has none either.
+ *
+ * @param multiscales - The OME-Zarr multiscales data
+ * @param flipY - Whether y increases downward when the world axes carry no
+ *   anatomical orientation (2D images)
+ * @returns Intrinsic to RAS+ matrix (column-major, x first), or `undefined`
+ *   when the store has no such transformation or it is not a linear one
+ */
+export function getIntrinsicToRAS(
+  multiscales: Multiscales,
+  flipY: boolean = false,
+): mat4 | undefined {
+  const [intrinsic, ...systems] = multiscales.metadata?.coordinateSystems ?? []
+  const candidates = (
+    multiscales.metadata?.coordinateTransformations ?? []
+  ).flatMap((transform) => {
+    const system = systems.find((s) => s.name === transform.output?.name)
+    return system && transform.input?.name === intrinsic.name
+      ? [{ transform, axes: system.axes }]
+      : []
+  })
+  const { dims, axesOrientations } = multiscales.images[0]
+  const world =
+    candidates.find(({ axes }) => axes.some((axis) => axis.orientation)) ??
+    (axesOrientations ? undefined : candidates[0])
+  if (!world) return undefined
+
+  const matrix = mat4.create()
+  try {
+    if (world.axes.some((axis, i) => axis.name !== dims[i])) {
+      throw new Error("its input and output axes are not in the same order")
+    }
+    const [itk] = ngffTransformToItkTransform(world.transform, dims)
+    const n = itk.transformType.inputDimension
+    for (let row = 0; row < n; row++) {
+      for (let col = 0; col < n; col++) {
+        matrix[col * 4 + row] = Number(itk.parameters[row * n + col])
+      }
+      matrix[12 + row] = Number(itk.parameters[n * n + row])
+    }
+    if (!mat4.determinant(matrix)) throw new Error("it is not invertible")
+  } catch (error) {
+    console.warn(
+      `[fidnii] Ignoring the transformation to "${world.transform.output?.name}":`,
+      error instanceof Error ? error.message : error,
+    )
+    return undefined
+  }
+
+  const orientations = Object.fromEntries(
+    world.axes.flatMap(({ name, orientation }) =>
+      orientation ? [[name, orientation as AnatomicalOrientation]] : [],
+    ),
+  )
+  const { x, y, z } = getOrientationMapping(orientations)
+  const isDownward = flipY && Object.keys(orientations).length === 0
+  const toRAS = mat4.fromScaling(mat4.create(), [0, 0, 0])
+  toRAS[x.physicalRow] = x.sign
+  toRAS[4 + y.physicalRow] = isDownward ? -1 : y.sign
+  toRAS[8 + z.physicalRow] = z.sign
+  return mat4.multiply(matrix, toRAS, matrix)
+}
+
+/**
  * Convert an affine matrix to a flat array for NIfTI header.
  * NIfTI uses srow_x, srow_y, srow_z which are the first 3 rows of the affine.
  *
@@ -132,6 +209,19 @@ export function getPixelDimensions(affine: mat4): [number, number, number] {
   const dz = Math.sqrt(affine[8] ** 2 + affine[9] ** 2 + affine[10] ** 2)
 
   return [dx, dy, dz]
+}
+
+/**
+ * Update an affine in place for an array whose rows were reversed in memory.
+ *
+ * @param affine - The 4x4 affine matrix of the array before the reversal
+ * @param rows - Number of rows (y dimension)
+ */
+export function reverseAffineRows(affine: mat4, rows: number): void {
+  for (let row = 0; row < 3; row++) {
+    affine[12 + row] += affine[4 + row] * (rows - 1)
+    affine[4 + row] = -affine[4 + row]
+  }
 }
 
 /**

@@ -139,6 +139,7 @@ export {
   calculateWorldBounds,
   createAffineFromNgffImage,
   createAffineFromOMEZarr,
+  getIntrinsicToRAS,
   getPixelDimensions,
   updateAffineForRegion,
 } from "./utils/affine.js"
@@ -162,6 +163,7 @@ export type {
 } from "./utils/orientation.js"
 export {
   applyOrientationToAffine,
+  getClosestOrientationMapping,
   getOrientationInfo,
   getOrientationMapping,
   getOrientationSigns,

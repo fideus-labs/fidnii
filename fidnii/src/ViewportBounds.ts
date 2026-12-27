@@ -3,6 +3,7 @@
 
 import type { Niivue } from "@niivue/niivue"
 import { SLICE_TYPE } from "@niivue/niivue"
+import { type mat4, vec3 } from "gl-matrix"
 
 import type { VolumeBounds } from "./types.js"
 
@@ -36,6 +37,31 @@ export function intersectBounds(
       Math.max(min[1], max[1]),
       Math.max(min[2], max[2]),
     ],
+  }
+}
+
+/**
+ * Axis-aligned bounding box of the corners of a box after a transformation.
+ */
+export function transformBounds(
+  { min, max }: VolumeBounds,
+  matrix: mat4,
+): VolumeBounds {
+  const low = vec3.fromValues(Infinity, Infinity, Infinity)
+  const high = vec3.fromValues(-Infinity, -Infinity, -Infinity)
+  for (let i = 0; i < 8; i++) {
+    const corner = vec3.fromValues(
+      i & 1 ? max[0] : min[0],
+      i & 2 ? max[1] : min[1],
+      i & 4 ? max[2] : min[2],
+    )
+    vec3.transformMat4(corner, corner, matrix)
+    vec3.min(low, low, corner)
+    vec3.max(high, high, corner)
+  }
+  return {
+    min: [low[0], low[1], low[2]],
+    max: [high[0], high[1], high[2]],
   }
 }
 

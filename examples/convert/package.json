@@ -13,14 +13,14 @@
   "dependencies": {
     "@awesome.me/webawesome": "^3.2.1",
     "@fideus-labs/fidnii": "workspace:*",
-    "@fideus-labs/fiff": "^0.5.2",
-    "@fideus-labs/ngff-zarr": "^0.12.3",
-    "@fideus-labs/worker-pool": "^1.0.0",
-    "@itk-wasm/downsample": "^1.8.1",
+    "@fideus-labs/fiff": "^0.8.2",
+    "@fideus-labs/ngff-zarr": "^0.44.1",
+    "@fideus-labs/worker-pool": "^2.1.0",
+    "@itk-wasm/downsample": "^2.0.2",
     "@itk-wasm/image-io": "^1.6.0",
     "@niivue/niivue": "^0.68.1",
     "itk-wasm": "1.0.0-b.196",
-    "zarrita": "^0.6.1"
+    "zarrita": "^0.7.5"
   },
   "devDependencies": {
     "sharp": "^0.34.5",

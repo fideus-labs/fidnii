@@ -9,6 +9,7 @@ import {
 } from "@fideus-labs/ngff-zarr/browser"
 import type { Niivue } from "@niivue/niivue"
 import { NVImage, SLICE_TYPE } from "@niivue/niivue"
+import { mat4 } from "gl-matrix"
 import { LRUCache } from "lru-cache"
 import { NIFTI1 } from "nifti-reader-js"
 
@@ -71,19 +72,33 @@ import {
   affineToNiftiSrows,
   calculateWorldBounds,
   createAffineFromOMEZarr,
+  getIntrinsicToRAS,
+  getPixelDimensions,
+  reverseAffineRows,
 } from "./utils/affine.js"
 import { pixelToWorldAffine, worldToPixelAffine } from "./utils/coordinates.js"
 import {
   applyOrientationToAffine,
+  getClosestOrientationMapping,
   getOrientationMapping,
 } from "./utils/orientation.js"
 import {
   boundsApproxEqual,
   computeViewportBounds2D,
   computeViewportBounds3D,
+  intersectBounds,
+  transformBounds,
 } from "./ViewportBounds.js"
 
 const DEFAULT_MAX_PIXELS = 50_000_000
+
+/** The image each slab in a Niivue volume list belongs to. */
+const slabOwners = new WeakMap<NVImage, OMEZarrNVImage>()
+
+/** The image that `volume`, itself or one of its slabs, belongs to. */
+const ownerOf = (volume: NVImage): OMEZarrNVImage | undefined =>
+  volume instanceof OMEZarrNVImage ? volume : slabOwners.get(volume)
+
 const DEFAULT_MAX_CACHE_ENTRIES = 200
 
 /**
@@ -193,6 +208,16 @@ export class OMEZarrNVImage extends NVImage {
    * buffer instead.
    */
   private readonly _flipY2DInData: boolean
+
+  /**
+   * Intrinsic coordinate system to RAS+ matrix of an OME-Zarr 0.6 store that
+   * places its image in a world system, possibly obliquely; `undefined` for
+   * any other store.
+   *
+   * Clip planes and all `VolumeBounds` stay in the intrinsic system, whose
+   * axes are the array's.
+   */
+  private readonly _intrinsicToRAS: mat4 | undefined
 
   /** Full volume bounds in world space */
   private readonly _volumeBounds: VolumeBounds
@@ -400,6 +425,11 @@ export class OMEZarrNVImage extends NVImage {
     this._flipY2DInData =
       this._flipY2D && this._is2D && this._channelInfo !== null
 
+    this._intrinsicToRAS = getIntrinsicToRAS(
+      this.multiscales,
+      this._is2D && this._flipY2D,
+    )
+
     // Detect time dimension from the zarr axes
     const tDimIndex = highResImage.dims.indexOf("t")
     if (tDimIndex !== -1) {
@@ -507,15 +537,17 @@ export class OMEZarrNVImage extends NVImage {
     if (autoLoad) {
       // Remove any existing fidnii-created volumes so the new image replaces
       // them, but leave unrelated NiiVue volumes/overlays intact.
-      const volumesToRemove = image.niivue.volumes.filter(
-        (v): v is OMEZarrNVImage => v instanceof OMEZarrNVImage,
-      )
-      for (const v of volumesToRemove) {
+      for (const v of [...image.niivue.volumes]) {
+        const owner = ownerOf(v)
+        if (!owner || owner === image) continue
         // Detach listeners and abort in-flight work before removing
-        v.detachNiivue(image.niivue)
+        owner.detachNiivue(image.niivue)
         image.niivue.removeVolume(v)
       }
-      image.niivue.addVolume(image)
+      // In a slice view, attachNiivue() has already added the slab in its place
+      if (!image._isSlabSliceType(image._detectSliceType(image.niivue))) {
+        image.niivue.addVolume(image)
+      }
       void image.populateVolume() // Fire-and-forget, returns immediately
     }
 
@@ -552,9 +584,7 @@ export class OMEZarrNVImage extends NVImage {
     // This is replaced by real data when loadResolutionLevel completes,
     // but having a reasonable placeholder avoids rendering glitches during
     // the initial frame.
-    const mapping = getOrientationMapping(
-      this.multiscales.images[0]?.axesOrientations,
-    )
+    const mapping = this._getAxisMapping()
     const placeholderAffine = [
       [0, 0, 0, 0],
       [0, 0, 0, 0],
@@ -563,7 +593,12 @@ export class OMEZarrNVImage extends NVImage {
     ]
     placeholderAffine[mapping.x.physicalRow][0] = mapping.x.sign
     let ySign = mapping.y.sign
-    if (this._flipY2D && this._is2D && !this._flipY2DInData) {
+    if (
+      this._flipY2D &&
+      this._is2D &&
+      !this._flipY2DInData &&
+      !this._intrinsicToRAS
+    ) {
       ySign = (ySign * -1) as 1 | -1
     }
     placeholderAffine[mapping.y.physicalRow][1] = ySign
@@ -880,15 +915,30 @@ export class OMEZarrNVImage extends NVImage {
    * `axesOrientations` on generated levels, so only level 0 carries
    * orientation. Since orientation is a property of the physical
    * space (not the resolution), it is correct to propagate it.
+   *
+   * A transformation to a world system replaces `axesOrientations`.
    */
   private _createOrientedAffine(ngffImage: NgffImage) {
     const affine = createAffineFromOMEZarr(
       ngffImage.scale,
       ngffImage.translation,
     )
+    if (this._intrinsicToRAS) {
+      return mat4.multiply(affine, this._intrinsicToRAS, affine)
+    }
     const orientations =
       ngffImage.axesOrientations ?? this.multiscales.images[0]?.axesOrientations
     return applyOrientationToAffine(affine, orientations)
+  }
+
+  /**
+   * Get the RAS row and sign of each array axis, as NiiVue reorients the
+   * loaded texture. For an oblique image, those are the closest ones.
+   */
+  private _getAxisMapping() {
+    return this._intrinsicToRAS
+      ? getClosestOrientationMapping(this._intrinsicToRAS)
+      : getOrientationMapping(this.multiscales.images[0]?.axesOrientations)
   }
 
   /**
@@ -974,7 +1024,10 @@ export class OMEZarrNVImage extends NVImage {
     // 2D Texture2D fast path ignores the orient shader, so the affine
     // y-flip has no visual effect. In that case the rows are reversed
     // in the pixel buffer instead (see _flipRowsInPlace).
-    if (this._flipY2D && this._is2D && !this._flipY2DInData) {
+    if (this._intrinsicToRAS) {
+      if (this._flipY2DInData) reverseAffineRows(affine, fetchedShape[1])
+      this.hdr.pixDims = [1, ...getPixelDimensions(affine), 0, 0, 0, 0]
+    } else if (this._flipY2D && this._is2D && !this._flipY2DInData) {
       // Get the y axis orientation mapping to find where the y scale is stored
       const orientations =
         ngffImage.axesOrientations ??
@@ -1052,8 +1105,7 @@ export class OMEZarrNVImage extends NVImage {
    * texture coordinates of the currently loaded data.
    */
   private updateNiivueClipPlanes(): void {
-    const orientations = this.multiscales.images[0]?.axesOrientations
-    const mapping = getOrientationMapping(orientations)
+    const mapping = this._getAxisMapping()
 
     // Permute a 3-vector from OME-Zarr axis order to RAS physical
     // row order, applying sign flips for axis direction.
@@ -1994,7 +2046,10 @@ export class OMEZarrNVImage extends NVImage {
         state.currentSliceType === SLICE_TYPE.MULTIPLANAR
       ) {
         // 3D render mode: compute from orthographic frustum
-        const nvBounds = computeViewportBounds3D(nv, this._volumeBounds)
+        const nvBounds = this._computeIntrinsicBounds(
+          this._intrinsicToRAS,
+          (volumeBounds) => computeViewportBounds3D(nv, volumeBounds),
+        )
         if (!new3DBounds) {
           new3DBounds = nvBounds
         } else {
@@ -2017,11 +2072,10 @@ export class OMEZarrNVImage extends NVImage {
         const sliceType = state.currentSliceType as SlabSliceType
         const slabState = this._slabBuffers.get(sliceType)
         const normScale = slabState?.normalizationScale ?? 1.0
-        const nvBounds = computeViewportBounds2D(
-          nv,
-          state.currentSliceType,
-          this._volumeBounds,
-          normScale,
+        const nvBounds = this._computeIntrinsicBounds(
+          this._getIntrinsicToSlice(nv, slabState?.nvImage),
+          (volumeBounds) =>
+            computeViewportBounds2D(nv, sliceType, volumeBounds, normScale),
         )
         newSlabBounds.set(sliceType, nvBounds)
       }
@@ -2080,6 +2134,38 @@ export class OMEZarrNVImage extends NVImage {
   }
 
   /**
+   * Get the matrix from the intrinsic system to the space `nv` draws the
+   * slices of a slab in. By default NiiVue draws them along the array axes of
+   * an oblique image, not in world space.
+   */
+  private _getIntrinsicToSlice(nv: Niivue, slab?: NVImage): mat4 | undefined {
+    if (!this._intrinsicToRAS || !slab?.mm2ortho || nv.opts.isSliceMM) {
+      return this._intrinsicToRAS
+    }
+    return mat4.multiply(mat4.create(), slab.mm2ortho, this._intrinsicToRAS)
+  }
+
+  /**
+   * Compute viewport bounds in the space of a view, and return the box that
+   * contains them in the intrinsic system.
+   */
+  private _computeIntrinsicBounds(
+    intrinsicToView: mat4 | undefined,
+    compute: (volumeBounds: VolumeBounds) => VolumeBounds,
+  ): VolumeBounds {
+    if (!intrinsicToView) return compute(this._volumeBounds)
+    const viewBounds = compute(
+      transformBounds(this._volumeBounds, intrinsicToView),
+    )
+    const viewToIntrinsic = mat4.create()
+    mat4.invert(viewToIntrinsic, intrinsicToView)
+    return intersectBounds(
+      transformBounds(viewBounds, viewToIntrinsic),
+      this._volumeBounds,
+    )
+  }
+
+  /**
    * Reload all active slabs (for all slice types that have buffers).
    */
   private _reloadAllSlabs(trigger: PopulateTrigger): void {
@@ -2093,11 +2179,7 @@ export class OMEZarrNVImage extends NVImage {
           const crosshairPos = nv.scene?.crosshairPos
           if (!crosshairPos || nv.volumes.length === 0) continue
           try {
-            const mm = nv.frac2mm([
-              crosshairPos[0],
-              crosshairPos[1],
-              crosshairPos[2],
-            ])
+            const mm = this._frac2mm(nv, crosshairPos)
             // frac2mm returns values in the slab NVImage's mm space, which
             // is normalized (world * normalizationScale). Convert back to
             // physical world coordinates for worldToPixel and other callers.
@@ -2447,14 +2529,21 @@ export class OMEZarrNVImage extends NVImage {
         break
     }
 
-    const orientations = this.multiscales.images[0]?.axesOrientations
-    const mapping = getOrientationMapping(orientations)
+    const mapping = this._getAxisMapping()
 
     // Find which NGFF axis maps to targetRow.
     // mapping.x/y/z have physicalRow; NGFF indices: x=2, y=1, z=0
     if (mapping.z.physicalRow === targetRow) return 0
     if (mapping.y.physicalRow === targetRow) return 1
     return 2
+  }
+
+  /**
+   * Convert a position in the first volume of `nv` to its mm space, which for
+   * an oblique image is not the one NiiVue draws slices in by default.
+   */
+  private _frac2mm(nv: Niivue, frac: ArrayLike<number>) {
+    return nv.frac2mm([frac[0], frac[1], frac[2]], 0, !!this._intrinsicToRAS)
   }
 
   /**
@@ -2496,7 +2585,7 @@ export class OMEZarrNVImage extends NVImage {
 
     let worldCoord: [number, number, number]
     try {
-      const mm = nv.frac2mm([crosshairPos[0], crosshairPos[1], crosshairPos[2]])
+      const mm = this._frac2mm(nv, crosshairPos)
       // frac2mm returns values in the slab NVImage's normalized mm space
       // (world * normalizationScale). Convert back to physical world.
       const ns = slabState.normalizationScale
@@ -2543,7 +2632,7 @@ export class OMEZarrNVImage extends NVImage {
           clampedWorld[1] * ns,
           clampedWorld[2] * ns,
         ]
-        const frac = nv.mm2frac(normalizedMM)
+        const frac = nv.mm2frac(normalizedMM, 0, !!this._intrinsicToRAS)
         frac[0] = Math.max(0, Math.min(1, frac[0]))
         frac[1] = Math.max(0, Math.min(1, frac[1]))
         frac[2] = Math.max(0, Math.min(1, frac[2]))
@@ -2598,31 +2687,27 @@ export class OMEZarrNVImage extends NVImage {
     // the 3D (or previous slab) NVImage is still attached. After the swap,
     // the 1×1×1 placeholder's identity affine would produce incorrect
     // coordinates.
-    let worldCoord: [number, number, number]
+    // Fall back to volume center
+    const image = this.multiscales.images[0]
+    const [z, y, x] = getVolumeShape(image)
+    let worldCoord = pixelToWorldAffine(
+      [z / 2, y / 2, x / 2],
+      this._createOrientedAffine(image),
+    )
     try {
       const crosshairPos = nv.scene?.crosshairPos
-      if (crosshairPos && nv.volumes.length > 0) {
-        const mm = nv.frac2mm([
-          crosshairPos[0],
-          crosshairPos[1],
-          crosshairPos[2],
-        ])
-        worldCoord = [mm[0], mm[1], mm[2]]
-      } else {
-        // Fall back to volume center
-        worldCoord = [
-          (this._volumeBounds.min[0] + this._volumeBounds.max[0]) / 2,
-          (this._volumeBounds.min[1] + this._volumeBounds.max[1]) / 2,
-          (this._volumeBounds.min[2] + this._volumeBounds.max[2]) / 2,
-        ]
+      const shown = nv.volumes[0]
+      // An image that takes the place of another opens on its own center
+      if (crosshairPos && shown && (ownerOf(shown) ?? this) === this) {
+        const mm = this._frac2mm(nv, crosshairPos)
+        // The volume may be another slab, in normalized mm space
+        const ns =
+          [...this._slabBuffers.values()].find((slab) => slab.nvImage === shown)
+            ?.normalizationScale ?? 1
+        worldCoord = [mm[0] / ns, mm[1] / ns, mm[2] / ns]
       }
     } catch {
-      // Fall back to volume center if frac2mm fails
-      worldCoord = [
-        (this._volumeBounds.min[0] + this._volumeBounds.max[0]) / 2,
-        (this._volumeBounds.min[1] + this._volumeBounds.max[1]) / 2,
-        (this._volumeBounds.min[2] + this._volumeBounds.max[2]) / 2,
-      ]
+      // Can't convert coordinates yet: keep the volume center
     }
 
     // Swap the slab's NVImage into this NV instance (after capturing coords)
@@ -2647,6 +2732,7 @@ export class OMEZarrNVImage extends NVImage {
       componentsPerVoxel,
     )
     const nvImage = new NVImage()
+    slabOwners.set(nvImage, this)
 
     // Initialize with placeholder NIfTI header (same as main image setup)
     const hdr = new NIFTI1()
@@ -3054,7 +3140,11 @@ export class OMEZarrNVImage extends NVImage {
           // Position the crosshair at the correct slice within this slab.
           // Without this, NiiVue defaults to the center of the slab which
           // corresponds to different physical positions at each resolution level.
-          const frac = attachedNv.mm2frac(normalizedMM)
+          const frac = attachedNv.mm2frac(
+            normalizedMM,
+            0,
+            !!this._intrinsicToRAS,
+          )
           // Clamp to [0,1] — when viewport-aware mode constrains the slab to
           // a subregion, the crosshair world position may be outside the slab's
           // spatial extent, causing mm2frac to return out-of-range values.
@@ -3135,7 +3225,9 @@ export class OMEZarrNVImage extends NVImage {
 
     // For 2D images, flip y before normalization (composes with orientation).
     // Skip when _flipY2DInData: rows are already reversed in the buffer.
-    if (this._flipY2D && this._is2D && !this._flipY2DInData) {
+    if (this._intrinsicToRAS) {
+      if (this._flipY2DInData) reverseAffineRows(affine, fetchedShape[1])
+    } else if (this._flipY2D && this._is2D && !this._flipY2DInData) {
       // Get the y axis orientation mapping to find where the y scale is stored
       const mapping = getOrientationMapping(ngffImage.axesOrientations)
       // The y scale is at affine[4 + physicalRow] (column 1, appropriate row)
@@ -3149,6 +3241,9 @@ export class OMEZarrNVImage extends NVImage {
       affine[i] *= normalizationScale
     }
     // affine[15] stays 1
+    if (this._intrinsicToRAS) {
+      nvImage.hdr.pixDims = [1, ...getPixelDimensions(affine), 0, 0, 0, 0]
+    }
 
     const srows = affineToNiftiSrows(affine)
     nvImage.hdr.affine = [
