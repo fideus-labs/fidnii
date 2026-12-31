@@ -11,6 +11,7 @@ import {
   fromTiff,
   getChannelInfo,
   getChunkShape,
+  getClosestOrientationMapping,
   getOrientationInfo,
   getOrientationMapping,
   getOrientationSigns,
@@ -57,6 +58,8 @@ declare global {
       TiffStore: typeof TiffStore
       buildTiff: typeof buildTiff
       makeImageTags: typeof makeImageTags
+      fromNgffZarr: typeof fromNgffZarr
+      getClosestOrientationMapping: typeof getClosestOrientationMapping
       getOrientationSigns: typeof getOrientationSigns
       getOrientationMapping: typeof getOrientationMapping
       getOrientationInfo: typeof getOrientationInfo
@@ -87,6 +90,8 @@ window.fidnii = {
   TiffStore,
   buildTiff,
   makeImageTags,
+  fromNgffZarr,
+  getClosestOrientationMapping,
   getOrientationSigns,
   getOrientationMapping,
   getOrientationInfo,

@@ -112,5 +112,6 @@ export async function fromTiff(
   return fromNgffZarr(store as unknown as Readable, {
     version: "0.5",
     ...options.ngffZarr,
+    kind: "multiscales",
   })
 }

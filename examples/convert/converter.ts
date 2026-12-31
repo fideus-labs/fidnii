@@ -492,7 +492,6 @@ export async function packageOutput(
   if (format === "ozx") {
     report(80, "Creating OZX file...")
     const ozxData = await toNgffZarrOzx(multiscales, {
-      enabledRfcs: [4],
       onProgress: onChunkProgress
         ? (completed, total) => onChunkProgress("packaging", completed, total)
         : undefined,
@@ -506,7 +505,8 @@ export async function packageOutput(
     try {
       const options: FiffWriteOptions = {
         compression: "deflate",
-        pool,
+        // worker-pool types its workers for Node too, fiff for browsers only
+        pool: pool as unknown as FiffWriteOptions["pool"],
         getPlane: zarrGet as FiffWriteOptions["getPlane"],
       }
       const buffer = await toOmeTiff(multiscales, options)
@@ -984,9 +984,9 @@ export async function cropMultiscales(
   const croppedRoot = zarr.root(croppedStore)
   const croppedArray = await zarr.create(croppedRoot.resolve("image"), {
     shape: croppedShape,
-    chunk_shape: croppedChunkShape,
-    data_type: sourceImage.data.dtype,
-    fill_value: 0,
+    chunkShape: croppedChunkShape,
+    dtype: sourceImage.data.dtype,
+    fillValue: 0,
     codecs: bytesOnlyCodecs(),
   })
   const fullSelection = new Array(croppedShape.length).fill(null)

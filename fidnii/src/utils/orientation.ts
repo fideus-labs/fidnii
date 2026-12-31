@@ -144,6 +144,35 @@ export function getOrientationMapping(
 }
 
 /**
+ * Get the orientation mappings of a matrix whose axes may be oblique: the RAS
+ * row each array axis is closest to, every row used once.
+ *
+ * The order of the choices and the ties must stay those of NiiVue's
+ * `calculateRAS()`, which decides how the loaded texture is reoriented.
+ *
+ * @param affine - 4x4 matrix to RAS+ (column-major)
+ * @returns Mappings for x, y, and z axes
+ */
+export function getClosestOrientationMapping(affine: mat4): {
+  x: OrientationMapping
+  y: OrientationMapping
+  z: OrientationMapping
+} {
+  const pick = (column: number, rows: (0 | 1 | 2)[]): OrientationMapping => {
+    const size = (row: number) => Math.abs(affine[column * 4 + row])
+    const physicalRow = rows.reduce((a, b) => (size(b) > size(a) ? b : a))
+    return { physicalRow, sign: affine[column * 4 + physicalRow] < 0 ? -1 : 1 }
+  }
+  const x = pick(0, [0, 1, 2])
+  const y = pick(
+    1,
+    ([2, 1, 0] as const).filter((row) => row !== x.physicalRow),
+  )
+  const z = pick(2, [(3 - x.physicalRow - y.physicalRow) as 0 | 1 | 2])
+  return { x, y, z }
+}
+
+/**
  * Compute RAS+ sign multipliers from RFC-4 anatomical orientation metadata.
  *
  * For each spatial axis, determines whether the axis direction is aligned
